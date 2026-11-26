@@ -1,0 +1,21 @@
+services:
+  lastbus:
+    build: .
+    image: lastbus-dispatch:local
+    ports:
+      - "8000:8000"
+    environment:
+      LASTBUS_DB_PATH: /data/lastbus.db
+      TZ: Asia/Shanghai
+    volumes:
+      - lastbus-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+volumes:
+  lastbus-data:
