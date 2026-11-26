@@ -145,6 +145,11 @@ class ActualReportResponse(BaseModel):
         description="实发是否落在录入的 [计划时刻, 最晚时刻] 之外（仅提示，不影响保留）"
     )
     message: str
+    annotation: dict | None = Field(
+        default=None,
+        description="若当前班表已签单且本车原列停运，这里是挂到交班单上的实发附记",
+    )
+    sheet_id: str | None = Field(default=None, description="附记所属交班单号（如有）")
 
 
 class NightTripView(BaseModel):
@@ -241,3 +246,216 @@ class DeleteNightResponse(BaseModel):
 
 class HealthResponse(BaseModel):
     status: str
+
+
+# ---------------------------------------------------------------------------
+# 夜班交班签单
+# ---------------------------------------------------------------------------
+
+# 这些键都可能被调用方用来表达“确认停运的车次”。
+_SUSPENDED_LIST_KEYS = (
+    "suspended_trip_ids",
+    "suspended_ids",
+    "suspended_trips",
+    "suspended",
+    "suspend_trip_ids",
+    "cancelled_trip_ids",
+    "canceled_trip_ids",
+    "cancelled_ids",
+    "canceled_ids",
+    "cancelled_trips",
+    "canceled_trips",
+    "cancelled",
+    "canceled",
+    "cancel_trip_ids",
+    "out_of_service_trip_ids",
+    "out_of_service_ids",
+    "out_of_service_trips",
+    "out_of_service",
+    "stopped_trip_ids",
+    "stopped_trips",
+    "stopped",
+    "disrupted_trip_ids",
+    "outage_trip_ids",
+    # 该接口唯一需要提交的就是停运清单，因此通用 id 键也按停运清单解释：
+    "trip_ids",
+    "ids",
+)
+
+# 这些键可能携带“每车一项结果”的对象数组/映射。
+_RESULT_CONTAINER_KEYS = (
+    "results",
+    "trip_results",
+    "items",
+    "entries",
+    "confirmations",
+    "trip_statuses",
+    "statuses",
+    "manifest",
+    "trips",
+)
+
+
+def _coerce_id_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value.strip()] if value.strip() else []
+    if isinstance(value, (list, tuple, set)):
+        out: list[str] = []
+        for item in value:
+            if isinstance(item, str):
+                if item.strip():
+                    out.append(item.strip())
+            elif isinstance(item, dict):
+                tid = item.get("trip_id") or item.get("id")
+                if isinstance(tid, str) and tid.strip():
+                    out.append(tid.strip())
+        return out
+    return []
+
+
+def _suspended_from_object(item: dict[str, Any]) -> str | None:
+    tid = item.get("trip_id") or item.get("id")
+    if not isinstance(tid, str) or not tid.strip():
+        return None
+    tid = tid.strip()
+    for flag_key in ("suspended", "cancelled", "canceled", "out_of_service", "stopped"):
+        if item.get(flag_key) is True:
+            return tid
+    status_value = item.get("status") or item.get("result") or item.get("state")
+    if isinstance(status_value, str):
+        lowered = status_value.strip().lower().replace("-", "_").replace(" ", "_")
+        if any(
+            token in lowered
+            for token in ("suspend", "cancel", "out_of_service", "stopped", "停运", "取消")
+        ):
+            return tid
+    return None
+
+
+class SignOffIn(BaseModel):
+    """签单请求。
+
+    规范写法 ``{"suspended_trip_ids": ["G1002"]}``；同时兼容常见的
+    cancelled 命名、裸字符串数组、以及每车结果对象等写法。
+    实发时刻不需要也不接受在本接口填报——签单一律以已入账实发为准。
+    """
+
+    model_config = ConfigDict(
+        extra="ignore",
+        json_schema_extra={
+            "example": {
+                "suspended_trip_ids": ["G1002"],
+                "note": "整夜施工，G1002 已核实停运",
+                "operator": "站务员李某",
+            }
+        },
+    )
+
+    suspended_trip_ids: list[TripId] = Field(
+        default_factory=list, description="已核实停运的车次编号"
+    )
+    note: str | None = Field(default=None, max_length=500, description="交班备注")
+    operator: str | None = Field(default=None, max_length=64, description="交班人/站务员")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_body(cls, data: Any) -> Any:
+        # 兼容直接 POST 一个字符串数组：["G1002", "G1003"]
+        if isinstance(data, list):
+            return {"suspended_trip_ids": _coerce_id_list(data)}
+        if not isinstance(data, dict):
+            return data
+
+        merged: list[str] = []
+
+        def absorb(values: list[str]) -> None:
+            for value in values:
+                if value not in merged:
+                    merged.append(value)
+
+        for key in _SUSPENDED_LIST_KEYS:
+            if key in data:
+                absorb(_coerce_id_list(data[key]))
+
+        # {"results": [{"trip_id": "G1", "status": "suspended"}, ...]}
+        for key in _RESULT_CONTAINER_KEYS:
+            container = data.get(key)
+            if isinstance(container, list):
+                for item in container:
+                    if isinstance(item, str):
+                        # 纯字符串条目：本接口只接收停运清单，按停运车次吸收。
+                        absorb(_coerce_id_list([item]))
+                    elif isinstance(item, dict):
+                        tid = _suspended_from_object(item)
+                        if tid:
+                            absorb([tid])
+            elif isinstance(container, dict):
+                # {"G1002": "suspended", "G1001": "actual"}
+                for tid, status_value in container.items():
+                    item = {"trip_id": tid}
+                    if isinstance(status_value, str):
+                        item["status"] = status_value
+                    elif isinstance(status_value, dict):
+                        item = {**status_value, "trip_id": tid}
+                    suspended_id = _suspended_from_object(item)
+                    if suspended_id:
+                        absorb([suspended_id])
+
+        # 兜底：未识别的扁平键，若值本身就是停运状态词（如 {"G1002": "cancelled"}）
+        known = set(_SUSPENDED_LIST_KEYS) | set(_RESULT_CONTAINER_KEYS) | {
+            "note",
+            "operator",
+        }
+        for key, value in data.items():
+            if key in known:
+                continue
+            if isinstance(value, str) and _suspended_from_object(
+                {"trip_id": key, "status": value}
+            ):
+                absorb([str(key)])
+            elif value is True and isinstance(key, str):
+                # {"G1002": true} 过于宽泛，可能是其他布尔语义，不做猜测。
+                continue
+
+        normalized = dict(data)
+        normalized["suspended_trip_ids"] = merged
+        return normalized
+
+
+class SupplementIn(BaseModel):
+    """对交班单补报实发（车次可放在 body 或 path 中）。"""
+
+    model_config = ConfigDict(
+        extra="ignore",
+        json_schema_extra={"example": {"trip_id": "G1002", "minute": 96}},
+    )
+
+    trip_id: TripId | None = Field(default=None, description="补报车次（path 已给时可省）")
+    minute: int = Field(ge=0, description="实发时刻（当晚起算的整数分钟），只记首次")
+    note: str | None = Field(default=None, max_length=500)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_keys(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        normalized = dict(data)
+        if "minute" not in normalized:
+            for alias in (
+                "actual_minute",
+                "actual_departure",
+                "actual_departure_minute",
+                "departure_minute",
+                "time",
+            ):
+                if alias in normalized and normalized[alias] is not None:
+                    normalized["minute"] = normalized[alias]
+                    break
+        if not normalized.get("trip_id"):
+            for alias in ("id", "trip", "tripId"):
+                if alias in normalized and normalized[alias] is not None:
+                    normalized["trip_id"] = normalized[alias]
+                    break
+        return normalized

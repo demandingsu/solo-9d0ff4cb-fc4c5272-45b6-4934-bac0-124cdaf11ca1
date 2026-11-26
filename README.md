@@ -1,7 +1,9 @@
-# 末班接驳调度 API
+# 末班接驳调度 + 夜班签单 API
 
 FastAPI + SQLite。录入一晚最多 10 趟车、12 条接驳；报实发（只记首次）；
-按当前时刻查留车指令。所有时刻都是“当晚起算的整数分钟”。
+按当前时刻查留车指令。夜班交班时可把已核实停运的车次签成交班单，
+支持停运车补报实发附记，并在清空/重录后凭单号查原单。所有时刻都是
+“当晚起算的整数分钟”。
 
 ## 启动
 
@@ -29,9 +31,25 @@ pytest
 | `PUT` | `/api/night` | 整晚录入（覆盖式；已有实发时需 `?force=true`） |
 | `GET` | `/api/night` | 查看班次、接驳、实发 |
 | `DELETE` | `/api/night` | 清空；已有实发时需 `?force=true` |
-| `POST` | `/api/trips/{trip_id}/actual` | 报实发，body `{"minute": 72}`，只记首次 |
+| `POST` | `/api/trips/{trip_id}/actual` | 报实发/补报，body `{"minute": 72}`，只记首次；若已签单且本车原列停运，自动挂实发附记 |
 | `GET` | `/api/dispatch?current_minute=70` | 查留车指令 |
+| `POST` | `/api/signoffs` | **签单**：body `{"suspended_trip_ids": [...]}` 交已核实停运车次；同一份班表只出一张单，重复签返回原单号 |
+| `GET` | `/api/signoffs/{sheet_id}` | **查单**：原单冻结结论 + 补报实发附记；也支持 `QD-0001` 单号、数字序号、`/latest`、`/current` |
+| `POST` | `/api/signoffs/{sheet_id}/supplements` | **对单补报**：body `{"trip_id":"G1002","minute":96}`（班表仍在用时；只记首次） |
+| `GET` | `/api/signoffs` | 全部交班单摘要 |
 | `GET` | `/health` | 健康检查 |
+
+打开 <http://127.0.0.1:8000/docs> 即可在 Swagger 里完成**签单、补报、查单**
+三个动作（规范前缀 `/api/signoffs` 在文档中可见；`/api/sheets`、
+`/api/handovers`、`/api/orders`、`/api/night/sign` 等常见命名也作为别名挂载，
+但默认不重复出现在文档里）。
+
+`examples/signoff_demo.sh` 用 curl 完整跑“出错整单退回 → 实发/签单交错 →
+重复签返回原号 → 停运车补报附记 → 清空查旧单 → 重录后同号上报不串单”：
+
+```bash
+BASE_URL=http://127.0.0.1:8000 ./examples/signoff_demo.sh
+```
 
 `examples/demo.sh` 用 curl 跑完“录入 → 首次/重复上报 → 正常排班 → 取舍 →
 待核 → 超窗实发”的完整流程：
@@ -64,6 +82,45 @@ BASE_URL=http://127.0.0.1:8000 ./examples/demo.sh
 - **排序目标**：先最大化保住的接驳条数，同条数时最小化待发车总晚点
   `sum(建议时刻 - 计划时刻)`（已实发车不计晚点）。
 
+## 夜班签单（交班单）规则
+
+数据模型在原三表之外增加：`app_meta`（当前班表世代）、
+`signoff_sheets`（单号 + 世代唯一 + 冻结快照 JSON）、
+`sheet_annotations`（单级实发附记，`(sheet_id, trip_id)` 主键）。
+
+- **以已入账实发为准**：`POST /api/signoffs` 只需提交“已核实停运”的车次，
+  每趟车的另一项结果由库中实发自动判定。
+- **每车恰有一项结果**，否则 `422` 整单退回，响应顶层和 `detail` 内都给出
+  三类车次清单与中文说明，且不写任何单：
+  - `missing_trip_ids`：既无已入账实发、也未确认停运（缺少结果）；
+  - `both_trip_ids`：已有实发却又被报停运（两项都有）；
+  - `unknown_trip_ids`：停运清单里的班表外车次。
+- **单上结论**：每车记 `result/status = "actual" | "suspended"` 及签发时实发；
+  每条接驳按两车**签发时实发间隔** `to_actual - from_actual` 与
+  `min_transfer_minutes` 比较：`gap >= min` 为**接上**
+  （`verdict="kept"`），否则**失接**（`verdict="missed"`，同时
+  `status="unkept"` 与 `/api/dispatch` 词表对齐）；涉及停运车的接驳
+  `verdict="suspended"`，进 `suspended_connection_ids` **另列**，不判接/失接。
+- **同一班表一张单**：每次 `PUT /api/night` 重录都会轮换一个新的
+  `generation_id`；`signoff_sheets.generation_id UNIQUE` 从库级保证一班一单。
+  重复签单（哪怕 body 不同）不报错、不新建，`200` 返回原单号并带
+  `created=false, already_signed=true`。并发首次签单由 `BEGIN IMMEDIATE`
+  串行化 + 唯一约束兜底，8 线程实测只出一张单。
+- **补报与附记**：班表仍在用（单的世代 == 当前世代）时，对单上停运车调用
+  既有 `POST /api/trips/{id}/actual` 或单级
+  `POST /api/signoffs/{id}/supplements` 都按“只记首次”写入；首次入账的同一
+  事务里把实发复制成该单的 `sheet_annotations`。查单时该车带
+  `annotation/supplement` 与 `supplementary_actual=<分钟>`，但 `result`、
+  签发时 `actual_departure` 以及接驳判定等**签发结论一律不变**（冻结在
+  `payload_json`）。
+- **清空/重录不串单**：签单保存的是完整快照，附记也挂在单号下，所以
+  `DELETE /api/night?force=true` 或 `PUT /api/night?force=true` 之后，仍可
+  `GET /api/signoffs/{旧单号}` 查原单与附记。重录生成新世代，新班表里
+  **同号车次属于新世代**：对它报实发只会进新班表，钩子只认当前世代的单，
+  绝不会写到旧单；旧单的单级补报入口此时返回 `409`，引导走当前班表上报。
+- **单号形态**：`sheet_id` 为不透明 ID（如 `SO-9f3a…`，URL 用），另有顺序号
+  `sheet_no` 与人类单号 `sheet_code`（如 `QD-0001`）；`GET` 路径三种都认。
+
 ## 算法
 
 设每趟车发车时刻为变量，接驳 (前车→后车, w) 保住当且仅当
@@ -85,7 +142,7 @@ BASE_URL=http://127.0.0.1:8000 ./examples/demo.sh
 ## 测试
 
 ```bash
-pytest        # 44 个用例
+pytest        # 60 个用例
 ```
 
 - `tests/test_scheduler.py`：算法单元测试（窗口、实发固定、待核隔离、
@@ -96,3 +153,6 @@ pytest        # 44 个用例
   迟发上报、待核、重录保护、快照 digest 等）。
 - `tests/test_concurrency.py`：8 线程同时报同一趟车的实发只有一条生效；
   写线程持续写入时，多次查指令的实发快照始终自洽；事务回滚。
+- `tests/test_signoff.py`：签单三类退回清单、一班一单与重复签返回原号、
+  接上/失接/停运另列判定、补报附记与结论冻结、只记首次、清空/重录后查旧单、
+  重录后同号上报不串单、单号/别名入口、8 线程并发首签只出一单。

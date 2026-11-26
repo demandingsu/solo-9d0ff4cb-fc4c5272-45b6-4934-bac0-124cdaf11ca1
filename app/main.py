@@ -22,6 +22,8 @@ from fastapi.responses import RedirectResponse
 
 from . import db
 from .scheduler import ConnectionSpec, TripSpec, schedule
+from .signoff_api import create_signoff as create_signoff_endpoint
+from .signoff_api import router as signoff_router
 from .schemas import (
     ActualEntry,
     ActualIn,
@@ -65,18 +67,92 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="末班接驳调度 API",
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
     description=(
-        "录入一晚的班次与接驳，报实发（只记首次），查询留车指令。\n\n"
+        "录入一晚的班次与接驳，报实发（只记首次），查询留车指令；"
+        "夜班交班时还可签单、补报实发附记并凭单号查原单。\n\n"
+        "## 调度规则\n"
         "所有时刻均为当晚起算的整数分钟。查指令时：\n"
         "- 待发车窗口下界 = max(当前时刻, 计划时刻)，上界仍为录入的最晚时刻；\n"
         "- 过了最晚时刻仍未报实发的车，以及与它相关的接驳，单列待核；\n"
         "- 其余接驳在固定实发 + 待发窗口下整体排班：先最大化保住条数，"
         "同条数时最小化待发车总晚点。\n\n"
-        "一份答复只读一次已提交的实发快照，响应里的 digest 可用于对账。"
+        "一份答复只读一次已提交的实发快照，响应里的 digest 可用于对账。\n\n"
+        "## 夜班签单（交班单）\n"
+        "- `POST /api/signoffs`：提交已核实停运的车次完成签单；"
+        "签单以当时已入账实发为准，每趟车须恰有“已报实发/确认停运”一项结果，"
+        "否则列明缺少结果、两项都有、班表外三类车次并整单退回；\n"
+        "- 同一份班表只出一张单，重复签单返回原单号；\n"
+        "- `POST /api/trips/{trip_id}/actual` 即补报入口（只记首次），"
+        "若该车原列停运，查单 `GET /api/signoffs/{sheet_id}` 可见实发附记，"
+        "签发结论不变；\n"
+        "- 清空或重录后旧单与附记仍可凭单号查询，新班表同号车次不会串入旧单。"
     ),
+    openapi_tags=[
+        {"name": "录入", "description": "整晚班表与接驳的录入、查看、清空"},
+        {"name": "实发", "description": "实发/补报上报，只记首次"},
+        {"name": "调度", "description": "留车指令与排班"},
+        {"name": "签单/交班单", "description": "夜班签单、实发附记、凭单号查单"},
+        {"name": "运维", "description": "健康检查"},
+    ],
 )
+
+# 同一组签单接口挂到常见命名前缀下；只有规范前缀出现在 /docs。
+_SIGNOFF_PREFIXES = (
+    "/api/signoffs",
+    "/api/signoff",
+    "/api/sign-sheets",
+    "/api/sign-sheet",
+    "/api/sign_offs",
+    "/api/sign_off",
+    "/api/sheets",
+    "/api/sheet",
+    "/api/shift-sheets",
+    "/api/shift-sheet",
+    "/api/handover-sheets",
+    "/api/handover-sheet",
+    "/api/handovers",
+    "/api/handover",
+    "/api/handoffs",
+    "/api/handoff",
+    "/api/orders",
+    "/api/order",
+    "/api/tickets",
+    "/api/ticket",
+    "/api/manifests",
+    "/api/manifest",
+    "/api/shift-reports",
+    "/api/shift-report",
+    "/api/night/signoffs",
+    "/api/night/signoff",
+    "/api/night/sheets",
+    "/api/night/orders",
+)
+for _prefix in _SIGNOFF_PREFIXES:
+    app.include_router(
+        signoff_router,
+        prefix=_prefix,
+        include_in_schema=(_prefix == "/api/signoffs"),
+    )
+
+# 不带资源前缀的动作性别名（部分调用方可能直接 POST 这些路径签单）。
+for _path in (
+    "/api/sign",
+    "/api/sign-off",
+    "/api/sign_off",
+    "/api/night/sign",
+    "/api/night/sign-off",
+    "/api/night/sign_off",
+    "/api/handover/sign",
+):
+    app.add_api_route(
+        _path,
+        create_signoff_endpoint,
+        methods=["POST", "PUT"],
+        include_in_schema=False,
+        tags=["签单/交班单"],
+    )
 
 
 @app.get("/", include_in_schema=False)
@@ -225,10 +301,17 @@ def delete_night(
     "/api/trips/{trip_id}/actual",
     response_model=ActualReportResponse,
     tags=["实发"],
-    summary="报实发时刻（只记首次）",
+    summary="报实发/补报实发时刻（只记首次）",
     responses={404: {"description": "车次未录入"}},
 )
+@app.post(
+    "/api/trips/{trip_id}/supplement",
+    response_model=ActualReportResponse,
+    tags=["实发"],
+    include_in_schema=False,
+)
 def report_actual(trip_id: str, payload: ActualIn) -> ActualReportResponse:
+    annotation: dict | None = None
     try:
         with db.write_tx(_db_path()) as conn:
             row = conn.execute(
@@ -244,6 +327,26 @@ def report_actual(trip_id: str, payload: ActualIn) -> ActualReportResponse:
                 "WHERE trip_id = ?",
                 (trip_id,),
             ).fetchone()
+            # 首次入账时，若当前世代已有交班单且本车在单内（通常原列停运），
+            # 同步复制一条单级实发附记；重录后世代不同，不会碰到旧单。
+            if created:
+                raw_annotation = db.attach_annotation_for_current_sheet(
+                    conn,
+                    trip_id,
+                    stored["minute"],
+                    stored["recorded_at"],
+                )
+                if raw_annotation is not None:
+                    annotation = {
+                        "sheet_id": raw_annotation["sheet_id"],
+                        "trip_id": raw_annotation["trip_id"],
+                        "minute": raw_annotation["minute"],
+                        "actual_departure": raw_annotation["minute"],
+                        "recorded_at": raw_annotation["recorded_at"],
+                        "created_at": raw_annotation["created_at"],
+                        "kind": "actual_supplement",
+                        "message": "补报已入账，交班单已增加实发附记；签发结论照旧",
+                    }
     except sqlite3.Error as exc:
         raise HTTPException(status_code=503, detail="database unavailable") from exc
 
@@ -251,6 +354,8 @@ def report_actual(trip_id: str, payload: ActualIn) -> ActualReportResponse:
     outside = _outside_window(planned, latest, kept)
     if created:
         message = "已记录首次实发时刻"
+        if annotation is not None:
+            message += "；已记为交班单实发附记，签发结论不变"
     else:
         message = f"该车已有实发 {kept} 分钟，本次上报未覆盖"
     if outside:
@@ -263,6 +368,8 @@ def report_actual(trip_id: str, payload: ActualIn) -> ActualReportResponse:
         first_reported_at=stored["recorded_at"],
         outside_plan_window=outside,
         message=message,
+        annotation=annotation,
+        sheet_id=annotation["sheet_id"] if annotation else None,
     )
 
 
